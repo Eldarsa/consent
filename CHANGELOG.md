@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.1
+
+- **One Consent Mode default per page.** The head script no longer pushes a
+  second `default` when the data layer already holds one. On a site whose
+  framework loads the head script late (a `<Script src>` in Next's App
+  Router), the controller's `ensureDefault` could run first; the head script
+  then pushed a second default after the stored answer's update, putting the
+  tags back to the default until the update came again. The stored answer is
+  still applied either way. Seen live on one site, 2026-11-28. Nothing to
+  change in a site.
+
 ## 0.3.0
 
 A second outside review. The persistence protocol changes: **the browser

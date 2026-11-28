@@ -7,8 +7,8 @@ const config = { cookieName: 'site_consent', version: 2, maxAgeSeconds: 1000 };
 // free `dataLayer` identifier, `document.cookie`, `navigator` and
 // `localStorage` are what it touches. `memory` is what localStorage holds
 // under the cookie's name (undefined = this browser has no storage).
-function load(cookie: string, opts: { model?: ConsentModel; gpc?: boolean; firstPush?: Record<string, unknown>; memory?: string | null; policy?: 'signal-wins' | 'answer-wins' } = {}) {
-  const dataLayer: unknown[] = [];
+function load(cookie: string, opts: { model?: ConsentModel; gpc?: boolean; firstPush?: Record<string, unknown>; memory?: string | null; policy?: 'signal-wins' | 'answer-wins'; before?: unknown[] } = {}) {
+  const dataLayer: unknown[] = [...(opts.before ?? [])];
   const writes: string[] = [];
   const document = {
     get cookie() { return cookie; },
@@ -48,6 +48,15 @@ describe('inline consent script', () => {
     ]);
     // Without a first push the default comes first.
     expect(run('')[0][1]).toBe('default');
+  });
+
+  it('pushes no second default when one is already there (the controller ran first), and still restores the stored answer', () => {
+    const earlier = ['consent', 'default', { ad_storage: 'denied', analytics_storage: 'denied' }];
+    const { pushes } = load(`site_consent=${serializeConsent({ analytics: true, marketing: false }, config)}`, { before: [earlier] });
+    expect(pushes.filter((p) => p[1] === 'default')).toHaveLength(1);
+    expect(updates(pushes)).toEqual([['consent', 'update', consentModeParams({ analytics: true, marketing: false })]]);
+    // Something else on the data layer is not a default.
+    expect(load('', { before: [{ event: 'gtm.js' }, ['set', 'x', 1]] }).pushes.filter((p) => p[1] === 'default')).toHaveLength(1);
   });
 
   it('follows the consent model', () => {
