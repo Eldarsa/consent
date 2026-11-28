@@ -7,7 +7,7 @@
   "sideEffects": false,
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/OWNER/consent.git"
+    "url": "git+https://github.com/Eldarsa/consent.git"
   },
   "exports": {
     ".": {
