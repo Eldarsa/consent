@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import type { ConsentController } from './controller';
-import { browserGpc, unansweredConsent, type ConsentModel, type ConsentState } from './state';
+import type { ConsentModel, ConsentState } from './state';
 
 export interface ConsentBanner<T extends HTMLElement> {
   /**
@@ -37,6 +37,7 @@ export interface ConsentBanner<T extends HTMLElement> {
  *   moves into the banner, Escape closes it and focus goes back to the link.
  * - The banner appears only after hydration (the cookie is read in the
  *   browser), and never for a visitor whose answer still counts.
+ * - An answer given in another tab closes the question here too.
  *
  * What the markup must do: draw "reject all" and "accept all" as the same
  * control side by side, so no is exactly as easy as yes, and never block the
@@ -60,11 +61,22 @@ export function useConsentBanner<T extends HTMLElement = HTMLDivElement>(consent
       consent.subscribeSettings(() => {
         opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         // The switches show what applies now: the answer, or the model's rule for no answer.
-        setChoiceState(consent.stored() ?? unansweredConsent(model, browserGpc()));
+        setChoiceState(consent.effective(model));
         setFromSettings(true);
         setView('choose');
       }),
     [consent, model],
+  );
+
+  // A decision applied anywhere — here, another banner on the page, another
+  // tab — answers the first-visit question and is what the switches show.
+  useEffect(
+    () =>
+      consent.subscribe((state) => {
+        setChoiceState(state);
+        setView((current) => (current === 'ask' ? 'hidden' : current));
+      }),
+    [consent],
   );
 
   /** Put the banner away and hand focus back to "Cookie settings" if that opened it. */
