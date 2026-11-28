@@ -37,6 +37,7 @@ let root: Root | null = null;
 let host: HTMLDivElement;
 beforeEach(() => {
   (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  localStorage.clear();
   host = document.createElement('div');
   document.body.appendChild(host);
   record.mockReset();
@@ -124,4 +125,33 @@ test('opt-out: no banner on arrival; "Cookie settings" shows what applies to a v
   expect(boxes()).toEqual([true, true]);
   click('close');
   expect(dialog()).toBeNull();
+});
+
+test('an answer given elsewhere — another banner, another tab — closes the question here and is what the switches then show', () => {
+  mount();
+  expect(dialog()!.dataset.view).toBe('ask');
+  act(() => consent.apply({ analytics: false, marketing: true }));
+  expect(dialog()).toBeNull();
+  expect(record).not.toHaveBeenCalled();
+  act(() => consent.openSettings());
+  expect(boxes()).toEqual([false, true]);
+  // With the choices open, a decision elsewhere updates the switches and leaves the panel open.
+  act(() => consent.apply({ analytics: true, marketing: false }));
+  expect(dialog()!.dataset.view).toBe('choose');
+  expect(boxes()).toEqual([true, false]);
+});
+
+test('opt-out with Global Privacy Control: the switches show marketing off, also over a stored yes', () => {
+  Object.defineProperty(navigator, 'globalPrivacyControl', { value: true, configurable: true });
+  try {
+    mount('opt-out');
+    act(() => consent.openSettings());
+    expect(boxes()).toEqual([true, false]);
+    click('close');
+    setCookie('a1m1v2');
+    act(() => consent.openSettings());
+    expect(boxes()).toEqual([true, false]);
+  } finally {
+    delete (navigator as { globalPrivacyControl?: boolean }).globalPrivacyControl;
+  }
 });

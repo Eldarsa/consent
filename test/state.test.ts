@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  assertConsentConfig,
   consentCookie,
+  effectiveConsent,
   consentModeParams,
   defaultSignal,
   getStoredConsent,
@@ -85,5 +87,43 @@ it('the server sets the same cookie, readable by scripts, for the whole period',
     name: 'site_consent',
     value: 'a1m1v3',
     options: { path: '/', maxAge: 1000, sameSite: 'lax', secure: true },
+  });
+});
+
+describe('effectiveConsent: what applies to a visitor now', () => {
+  it('the stored answer, else the rule for no answer', () => {
+    const stored = { analytics: true, marketing: false };
+    expect(effectiveConsent(stored, 'opt-in', false)).toEqual(stored);
+    expect(effectiveConsent(null, 'opt-in', true)).toEqual({ analytics: false, marketing: false });
+    expect(effectiveConsent(null, 'opt-out', false)).toEqual({ analytics: true, marketing: true });
+  });
+  it('in an opt-out model Global Privacy Control turns marketing off, also over a stored yes, unless the site chose answer-wins', () => {
+    const yes = { analytics: true, marketing: true };
+    expect(effectiveConsent(yes, 'opt-out', true)).toEqual({ analytics: true, marketing: false });
+    expect(effectiveConsent(yes, 'opt-out', true, { globalPrivacyControl: 'signal-wins' })).toEqual({ analytics: true, marketing: false });
+    expect(effectiveConsent(yes, 'opt-out', true, { globalPrivacyControl: 'answer-wins' })).toEqual(yes);
+    expect(effectiveConsent(null, 'opt-out', true, { globalPrivacyControl: 'answer-wins' })).toEqual({ analytics: true, marketing: false });
+    // Opt-in: a yes was asked for and given; the signal does not undo it.
+    expect(effectiveConsent(yes, 'opt-in', true)).toEqual(yes);
+  });
+});
+
+describe('assertConsentConfig', () => {
+  it('checks the fields it is given and nothing else', () => {
+    expect(() => assertConsentConfig({})).not.toThrow();
+    expect(() => assertConsentConfig(config)).not.toThrow();
+    expect(() => assertConsentConfig({ cookieName: '__Host-consent' })).not.toThrow();
+    expect(() => assertConsentConfig({ cookieName: '' })).toThrow(/plain name/);
+    expect(() => assertConsentConfig({ cookieName: 'a;b' })).toThrow(/plain name/);
+    expect(() => assertConsentConfig({ version: -1 })).toThrow(/version/);
+    expect(() => assertConsentConfig({ maxAgeSeconds: 0 })).toThrow(/maxAgeSeconds/);
+  });
+  it('a pattern that remembers where it last matched is refused: it would skip every other cookie', () => {
+    expect(() => assertConsentConfig({ optionalCookies: { analytics: [], marketing: [{ pattern: /^_fbp$/y, setBy: 'Meta' }] } })).toThrow(/g or y flag/);
+  });
+  it('the readers refuse a name that is not a plain name instead of building a broken pattern from it', () => {
+    g.document = { cookie: 'x=1' };
+    expect(() => getStoredConsent({ cookieName: 'a(b', version: 1 })).toThrow(/plain name/);
+    expect(() => consentCookie({ analytics: true, marketing: true }, { ...config, cookieName: 'a b' }, { secure: true })).toThrow(/plain name/);
   });
 });

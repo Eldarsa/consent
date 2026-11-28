@@ -17,3 +17,7 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
+      - name: Browsers for the real-browser tests
+        run: pnpm exec playwright install --with-deps chromium webkit
+      - name: The built package in real browsers
+        run: pnpm exec playwright test

@@ -11,5 +11,5 @@
     "isolatedModules": true,
     "noEmit": true
   },
-  "include": ["src/**/*", "test/**/*", "tsup.config.ts"]
+  "include": ["src/**/*", "test/**/*", "tsup.config.ts", "vitest.config.ts", "playwright.config.ts"]
 }

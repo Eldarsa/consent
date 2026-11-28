@@ -24,9 +24,9 @@ code that reads it.
 
 | Module | What it does |
 | --- | --- |
-| `state` | The answer `{ analytics, marketing }`, its cookie value (`a1m0v1`), the version rule, Google Consent Mode v2 signals, what applies to a visitor who has not answered (`opt-in` / `opt-out`, Global Privacy Control), the cookie as a server sets it |
+| `state` | The answer `{ analytics, marketing }`, its cookie value (`a1m0v1`), the version rule, Google Consent Mode v2 signals, `effectiveConsent` (what applies to a visitor now: the answer, else the model's rule, with Global Privacy Control), the cookie as a server sets it, `assertConsentConfig` |
 | `inline-script` | The `<head>` script: Consent Mode default, then the stored answer, before the tag manager loads |
-| `controller` | `createConsent(config, hooks)`: the one place an answer is applied — Consent Mode update → the site's hooks → cookies of a refused purpose removed → cookie written → subscribers |
+| `controller` | `createConsent(config, hooks)`: the one place an answer is applied — Consent Mode update → the site's hooks → cookies of a refused purpose removed → cookie and memory written → subscribers. `start(model)` at page start; answers from other tabs; a failing hook never stops a decision |
 | `cookies` | Which cookies to expire for a refused purpose, on the host and its parent domains |
 | `react` | `useConsentBanner(consent, model)`: when the banner shows, what the switches start as, focus and Escape. No markup |
 
@@ -47,6 +47,9 @@ export const CONSENT: ConsentConfig = {
 };
 
 export const consent = createConsent(CONSENT, {
+  // Other tools that follow consent. Runs on every decision and at page start.
+  onApply: (state) => (state.analytics ? analytics.optIn() : analytics.optOut()),
+  // Return the fetch promise: a network failure or a response that is not ok goes to onError.
   record: (state, source) =>
     fetch('/api/consent', {
       method: 'POST',
@@ -54,6 +57,8 @@ export const consent = createConsent(CONSENT, {
       body: JSON.stringify({ ...state, source }),
       keepalive: true,
     }),
+  // A hook threw, the record was not taken, storage was refused. The answer was applied all the same.
+  onError: (error, step) => reportError(error, { step }),
 });
 ```
 
@@ -69,7 +74,10 @@ import { consentDefaultScript } from '@venturetime/consent';
 'use client';
 import { useConsentBanner } from '@venturetime/consent/react';
 
-consent.ensureDefault();
+// Once, before optional SDKs initialise: a Consent Mode default exists, a
+// cookie a late server response got wrong is put right, and onApply runs
+// with what applies to this visitor — answered or not.
+consent.start('opt-in');
 
 export function Banner() {
   const b = useConsentBanner(consent, 'opt-in');
@@ -114,7 +122,11 @@ const cookie = consentCookie(state, CONSENT, { secure: true });
    refuse a request from another origin — its response sets the cookie that
    says what the visitor agreed to.
 7. **Hooks** for anything else that follows the answer (`onApply`: product
-   analytics opt-in and opt-out).
+   analytics opt-in and opt-out), and `onError` wired to the site's
+   monitoring.
+8. **One call at page start**, `consent.start(model)`, before optional SDKs
+   initialise. On the server, read the cookie with
+   `effectiveConsent(readConsent(cookie, CONFIG), model, request has Sec-GPC: 1, CONFIG)`.
 
 ## Moving a site onto it
 
@@ -135,6 +147,65 @@ const cookie = consentCookie(state, CONSENT, { secure: true });
 6. On the day it goes live: remove the vendor's tag from the tag manager,
    export the vendor's consent log, update the privacy policy so it lists the
    cookies itself, cancel the vendor.
+
+## What it guarantees, and what it does not
+
+**An older answer cannot come back.** The server sets the cookie when it has
+recorded an answer, and responses can arrive out of order: a slow "yes"
+landing after a quick "no", in this tab or another. Every answer is also kept
+in `localStorage` under the cookie's name, which no response can write. When
+the two disagree, that memory wins: as the late response lands if the page is
+still open, otherwise in the inline script of the next page load, before any
+tag runs, and the cookie is rewritten so the server reads the right answer
+too. The memory only corrects a cookie that exists — when the cookie ends
+(expired, cleared), so does the answer.
+
+**A failing hook cannot stop a decision.** If `onApply`, a subscriber or
+`record` throws, the answer is still stored, cleaned up after, announced and
+recorded. The failure goes to `onError`.
+
+**Tabs agree.** An answer in one tab reaches the tags, `onApply` and the
+banner in every other tab of the site at once.
+
+**Global Privacy Control**, in an `opt-out` model: marketing is off for as
+long as the browser sends the signal, also over a stored yes
+(`globalPrivacyControl: 'answer-wins'` in the config reverses that; decide it
+per market with whoever owns its privacy policy). In an `opt-in` model the
+signal changes nothing: nothing runs without a yes, and a yes was asked for.
+
+**What an answer is valid for:** this browser, this host, this cookie name,
+until the cookie's lifetime ends or `version` is raised. It carries no market
+and no model: a site that serves markets with different rules from one host
+should give each its own `cookieName`. An answer to a higher version than the
+site now runs still counts (a rollback), which assumes a version only adds to
+what was asked.
+
+What it does **not** guarantee:
+
+- **That a tag has stopped by the time the cleanup runs.** The Consent Mode
+  update is a command on the data layer; a tag manager normally acts on it at
+  once, but a tag in mid-flight can still write a cookie afterwards. The
+  stored answer is the durable part: from the next page load every tag starts
+  denied. Check what you rely on against your own container, with nothing
+  blocked.
+- **That every trace of a refused purpose is gone.** Cleanup removes cookies
+  a script can see, on the host and its parent domains, on the paths you list
+  (`/` by default). It cannot reach `HttpOnly` or server-set cookies, cookies
+  of another site in an iframe, or what a tag keeps in `localStorage` or
+  IndexedDB. Those are the site's to clean up where they exist.
+- **That a tag waits for consent at all.** A tag that does not check its
+  Consent Mode signal is not stopped by any banner.
+- **That the record was written.** The answer never waits for the server.
+  Wire `onError` to your monitoring, or a failing route goes unseen.
+
+## Tests
+
+`pnpm test` runs the unit tests. `pnpm test:browser` builds the package and
+runs it in Chromium and WebKit against a small test server
+(`test/browser`): real cookies with real paths and lifetimes, a server
+response that really arrives late, leaving the page before it lands, two
+tabs, Global Privacy Control. They do not run a real tag container; that
+check belongs in each site.
 
 ## Changing this package
 
