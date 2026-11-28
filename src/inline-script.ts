@@ -19,6 +19,11 @@ import { assertConsentConfig, defaultSignal, type ConsentConfig, type ConsentMod
  * marketing — also over a stored yes, unless the config says 'answer-wins'.
  * security_storage is always granted.
  *
+ * It pushes the default only when the data layer holds none yet (the
+ * controller's ensureDefault may have run first, if the framework loaded
+ * this script late); the stored decision is applied either way, so the page
+ * ends in the same state whichever ran first.
+ *
  * `firstPush` is put on the data layer before anything else — what the
  * site's container needs to know from the first event (a market, a currency).
  */
@@ -38,7 +43,12 @@ export function consentDefaultScript(
     'window.dataLayer=window.dataLayer||[];',
     ...(firstPush ? [`window.dataLayer.push(${JSON.stringify(firstPush).replace(/</g, '\\u003c')});`] : []),
     'function gtag(){dataLayer.push(arguments)}',
-    `gtag("consent","default",{ad_personalization:${d},ad_storage:${d},ad_user_data:${d},analytics_storage:${d},functionality_storage:${d},personalization_storage:${d},security_storage:"granted",wait_for_update:500});`,
+    // One default per page: the controller's ensureDefault (a safety net for
+    // shells where this script never ran) may have got there first. A second
+    // default after its update would put the tags back to the default until
+    // the update below arrives again.
+    'if(![].some.call(dataLayer,function(c){return c&&c[0]==="consent"&&c[1]==="default"}))' +
+      `gtag("consent","default",{ad_personalization:${d},ad_storage:${d},ad_user_data:${d},analytics_storage:${d},functionality_storage:${d},personalization_storage:${d},security_storage:"granted",wait_for_update:500});`,
     // p(x): the parts of a value that still counts (right version, not past its life), else null.
     `var n=Date.now(),r=/^a([01])m([01])(?:v(\\d+))?(?:t(\\d+))?$/,p=function(x){var k=x&&x.match(r);return k&&+(k[3]||1)>=${config.version}&&!(k[4]&&n>=+k[4]+${life})?k:null};`,
     `var c=(document.cookie.match(/(?:^|; )${name}=([^;]*)/)||[])[1],m=p(c);`,
