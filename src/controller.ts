@@ -159,7 +159,8 @@ export function createConsent(config: ConsentConfig, hooks: ConsentHooks = {}): 
   /** The cookie for a value, lasting what is left of that answer's life. */
   const cookieLine = (value: string) => {
     const answeredAt = consentAnsweredAt(value);
-    const maxAge = answeredAt === null ? config.maxAgeSeconds : Math.max(1, Math.floor((answeredAt + config.maxAgeSeconds * 1000 - Date.now()) / 1000));
+    // Rounded up: an answer written a millisecond after it was given still gets its whole life in seconds.
+    const maxAge = answeredAt === null ? config.maxAgeSeconds : Math.max(1, Math.ceil((answeredAt + config.maxAgeSeconds * 1000 - Date.now()) / 1000));
     return `${config.cookieName}=${value}; path=/; max-age=${maxAge}; samesite=lax`;
   };
   const rawCookie = () => document.cookie.match(new RegExp(`(?:^|; )${config.cookieName}=([^;]*)`))?.[1];
