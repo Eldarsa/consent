@@ -41,6 +41,7 @@ beforeEach(() => {
   host = document.createElement('div');
   document.body.appendChild(host);
   record.mockReset();
+  consent.setModel('opt-in');
   setCookie(null);
 });
 afterEach(() => {
@@ -64,7 +65,7 @@ test('opt-in: asks on the first visit; an answer is applied, recorded as given o
   click('accept');
   expect(dialog()).toBeNull();
   expect(consent.stored()).toEqual({ analytics: true, marketing: true });
-  expect(record).toHaveBeenCalledWith({ analytics: true, marketing: true }, 'banner');
+  expect(record).toHaveBeenCalledWith({ analytics: true, marketing: true }, 'banner', expect.any(Number));
 });
 
 test('nothing is pre-ticked: choosing starts with every switch off, and only what is switched on is saved', () => {
@@ -74,7 +75,7 @@ test('nothing is pre-ticked: choosing starts with every switch off, and only wha
   act(() => host.querySelector<HTMLInputElement>('input[aria-label="analytics"]')!.click());
   click('save');
   expect(consent.stored()).toEqual({ analytics: true, marketing: false });
-  expect(record).toHaveBeenCalledWith({ analytics: true, marketing: false }, 'banner');
+  expect(record).toHaveBeenCalledWith({ analytics: true, marketing: false }, 'banner', expect.any(Number));
 });
 
 test('closing the choices without answering leaves the question open', () => {
@@ -106,7 +107,7 @@ test('"Cookie settings": shows the stored answer, takes focus, records a change 
   expect(boxes()).toEqual([true, true]);
   expect(document.activeElement).toBe(dialog());
   click('reject');
-  expect(record).toHaveBeenCalledWith({ analytics: false, marketing: false }, 'settings');
+  expect(record).toHaveBeenCalledWith({ analytics: false, marketing: false }, 'settings', expect.any(Number));
   expect(dialog()).toBeNull();
   expect(document.activeElement).toBe(link);
 
@@ -151,6 +152,13 @@ test('opt-out with Global Privacy Control: the switches show marketing off, also
     setCookie('a1m1v2');
     act(() => consent.openSettings());
     expect(boxes()).toEqual([true, false]);
+    // …and saying yes to everything with the signal on still leaves marketing off, at once.
+    const applied: unknown[] = [];
+    const stop = consent.subscribe((state) => applied.push(state));
+    click('accept');
+    stop();
+    expect(applied).toEqual([{ analytics: true, marketing: false }]);
+    expect(record).toHaveBeenLastCalledWith({ analytics: true, marketing: true }, 'settings', expect.any(Number));
   } finally {
     delete (navigator as { globalPrivacyControl?: boolean }).globalPrivacyControl;
   }

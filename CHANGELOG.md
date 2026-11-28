@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.3.0
+
+A second outside review. The persistence protocol changes: **the browser
+owns the answer, and the server only renews what the browser sent it.**
+
+Breaking, for every site:
+
+- **The record route must stop setting the consent cookie.** `consentCookie`
+  is removed. A response to a request that carries an answer can land after
+  a later answer and put the older one back.
+- **Renew the cookie in the middleware instead**, on page requests:
+  `renewedConsentCookie(the cookie the request carried, config, { secure })`.
+- The stored value now carries the moment of the answer: `a1m0v1t<ms>`.
+  Values without it still count; the server gives them one at the next
+  renewal. `readConsent` ends an answer when its life is over (pass
+  `maxAgeSeconds`, i.e. the whole config).
+- `record(state, source, answeredAt)`: store the moment; requests can arrive
+  out of order.
+- Sites with a static copy of the inline script must regenerate it.
+
+Fixed:
+
+- **Global Privacy Control was bypassed at the moment of an answer**, from
+  another tab, and in the fallback default: only the next page load applied
+  it. Tags, `onApply` and subscribers now always get what applies; the
+  answer is stored and recorded as given. `consent.setModel(model)`
+  (`start` and `useConsentBanner` call it).
+- **An out-of-date cookie could reach the server** before the browser
+  repaired it. With renewal from the page request's own cookie, the first
+  request after any sequence of answers carries the last one.
+- **The repair could revive or extend an answer.** Both copies carry the
+  moment; the later one wins; a repair gives the cookie what is left of the
+  answer's life; an answer past its life counts for nothing.
+- **A cookie on another path was never found** from a page that could not
+  see it. List it by exact `name` and it is removed from any page.
+- **A browser refusing a cookie write could stop a decision.** Cookie and
+  storage writes are guarded and reported as `'storage'`.
+- `consent.dispose()`.
+
 ## 0.2.0
 
 Hardening after an outside review. Sites should call `consent.start(model)`

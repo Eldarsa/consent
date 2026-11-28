@@ -23,15 +23,24 @@ export interface ConsentState {
  */
 export type ConsentModel = 'opt-in' | 'opt-out';
 
-/** One optional cookie a tag sets: how to recognise its name, and who sets it. */
-export interface OptionalCookie {
-  /** Matches the cookie's name. No `g` or `y` flag: those make a pattern remember where it last matched. */
-  pattern: RegExp;
+/**
+ * One optional cookie a tag sets, and who sets it. Give either:
+ * - `pattern`: matches the names of cookies the page can SEE. A page only
+ *   sees cookies whose path covers its own address, so a pattern finds a
+ *   cookie set on `/app` only from pages under `/app`.
+ * - `name`: the exact name. It is removed on every listed path without
+ *   having to be seen first — use this for a cookie set on a path other
+ *   than `/`.
+ */
+export type OptionalCookie = {
   setBy: string;
   /** The paths the cookie may have been set on. A cookie can only be removed
    *  by naming its path. Default: `['/']`, where tags set theirs. */
   paths?: readonly string[];
-}
+} & (
+  | { /** No `g` or `y` flag: those make a pattern remember where it last matched. */ pattern: RegExp; name?: undefined }
+  | { name: string; pattern?: undefined }
+);
 
 /** What a site decides about its own consent; everything else here is the same for every site. */
 export interface ConsentConfig {
@@ -80,9 +89,11 @@ export function assertConsentConfig(config: Partial<ConsentConfig>): void {
   if ('maxAgeSeconds' in config && !(Number.isInteger(config.maxAgeSeconds) && config.maxAgeSeconds! > 0)) fail(`maxAgeSeconds ${config.maxAgeSeconds} is not a positive whole number`);
   if (config.globalPrivacyControl !== undefined && config.globalPrivacyControl !== 'signal-wins' && config.globalPrivacyControl !== 'answer-wins') fail(`globalPrivacyControl ${JSON.stringify(config.globalPrivacyControl)} is not a known policy`);
   for (const [purpose, cookies] of Object.entries(config.optionalCookies ?? {})) {
-    for (const { pattern, paths } of cookies) {
-      if (!(pattern instanceof RegExp)) fail(`${purpose}: a cookie pattern is not a RegExp`);
-      if (pattern.global || pattern.sticky) fail(`${purpose}: ${pattern} has a g or y flag, which makes it match differently from one call to the next`);
+    for (const { pattern, name, paths } of cookies) {
+      if ((pattern === undefined) === (name === undefined)) fail(`${purpose}: a cookie needs a pattern or a name, one of the two`);
+      if (name !== undefined && !/^[A-Za-z0-9_.$-]+$/.test(name)) fail(`${purpose}: cookie name ${JSON.stringify(name)} is not a plain name`);
+      if (pattern !== undefined && !(pattern instanceof RegExp)) fail(`${purpose}: a cookie pattern is not a RegExp`);
+      if (pattern && (pattern.global || pattern.sticky)) fail(`${purpose}: ${pattern} has a g or y flag, which makes it match differently from one call to the next`);
       for (const path of paths ?? []) if (!path.startsWith('/')) fail(`${purpose}: path ${JSON.stringify(path)} does not start with /`);
     }
   }
@@ -98,31 +109,54 @@ export interface ConsentModeParams {
   personalization_storage: Signal;
 }
 
-/** Compact cookie value: "a1m0v1" = analytics granted, marketing denied,
- *  answered under version 1. Short so the inline restore script's parser
- *  stays a one-liner. */
-export function serializeConsent(state: ConsentState, config: Pick<ConsentConfig, 'version'>): string {
-  return `a${state.analytics ? 1 : 0}m${state.marketing ? 1 : 0}v${config.version}`;
+const VALUE = /^a([01])m([01])(?:v(\d+))?(?:t(\d+))?$/;
+
+/**
+ * The stored value for an answer: "a1m0v1t1764342000000" = analytics
+ * granted, marketing denied, answered under version 1, at that moment
+ * (milliseconds). The moment is what makes an answer end on time however
+ * often its cookie is renewed, and what lets two copies of an answer be
+ * compared: the later one is the answer. Short, so the inline restore
+ * script's parser stays a one-liner.
+ */
+export function serializeConsent(state: ConsentState, config: Pick<ConsentConfig, 'version'>, answeredAt: number = Date.now()): string {
+  return `a${state.analytics ? 1 : 0}m${state.marketing ? 1 : 0}v${config.version}t${Math.floor(answeredAt)}`;
+}
+
+/** When the answer in a stored value was given (ms), or null: no value, junk,
+ *  or a value from before answers carried their moment. */
+export function consentAnsweredAt(value: string | undefined | null): number | null {
+  const t = value?.match(VALUE)?.[4];
+  return t === undefined ? null : Number(t);
 }
 
 /**
- * The answer in a cookie value, or null when there is none that still counts
- * (no cookie, junk, or an answer to an older version).
+ * The answer in a stored value, or null when there is none that still counts:
+ * no value, junk, an answer to an older version, or — when the config says
+ * how long an answer stands — an answer older than that.
  *
  * What an answer is valid for: this browser, on this host, under this cookie
- * name, for six months or whatever the site set, until the version is
- * raised. It carries no market and no model. Sites that serve markets with
- * different rules from one host should give each its own cookie name, or an
- * answer given under one market's wording counts in the other. An answer to
- * a HIGHER version than the site now runs also counts: that is what a
- * rollback looks like, and it assumes a version only ever adds to what was
- * asked. If a version can also take something away, raise it again instead
- * of rolling back.
+ * name, for `maxAgeSeconds` from the moment it was given, until the version
+ * is raised. It carries no market and no model. Sites that serve markets
+ * with different rules from one host should give each its own cookie name,
+ * or an answer given under one market's wording counts in the other. An
+ * answer to a HIGHER version than the site now runs also counts: that is
+ * what a rollback looks like, and it assumes a version only ever adds to
+ * what was asked. If a version can also take something away, raise it again
+ * instead of rolling back.
+ *
+ * A value with no moment in it (stored by 0.2 or earlier) is as old as its
+ * cookie lets it be; the server gives it one at the next renewal.
  */
-export function readConsent(value: string | undefined | null, config: Pick<ConsentConfig, 'version'>): ConsentState | null {
-  const m = value?.match(/^a([01])m([01])(?:v(\d+))?$/);
+export function readConsent(
+  value: string | undefined | null,
+  config: Pick<ConsentConfig, 'version'> & Partial<Pick<ConsentConfig, 'maxAgeSeconds'>>,
+  now: number = Date.now(),
+): ConsentState | null {
+  const m = value?.match(VALUE);
   if (!m) return null;
   if (Number(m[3] ?? 1) < config.version) return null;
+  if (m[4] !== undefined && config.maxAgeSeconds !== undefined && now >= Number(m[4]) + config.maxAgeSeconds * 1000) return null;
   return { analytics: m[1] === '1', marketing: m[2] === '1' };
 }
 
@@ -183,25 +217,27 @@ function cookieValue(cookieName: string): string | undefined {
 }
 
 /**
- * The stored value in this browser, or undefined: the cookie, corrected by
- * the browser's own memory of the latest answer when the two disagree.
+ * The stored value in this browser, or undefined: the cookie, unless the
+ * browser's own memory holds a LATER answer.
  *
- * Why there is a second memory: the server sets the cookie again when it has
- * recorded an answer, and its responses can arrive out of order — a slow
- * "yes" landing after a quick "no" would put the yes back. Every answer is
- * therefore also kept in localStorage under the cookie's name, which no
- * response can write. It only ever corrects a cookie that exists: with no
- * cookie (expired, cleared) it counts for nothing, so an answer still ends
- * when its cookie does.
+ * The browser owns the answer. It writes the cookie the moment the visitor
+ * answers, and the server only ever sends back the value the browser sent it
+ * (renewedConsentCookie). One case is left where a response can still land
+ * out of date: a page request already on its way from one tab while the
+ * visitor answers in another. So every answer is also kept in localStorage
+ * under the cookie's name, with its moment, and the later of the two is the
+ * answer. The memory only corrects a cookie that exists: with no cookie
+ * (expired, cleared) it counts for nothing, so an answer ends when its
+ * cookie does.
  */
-export function storedConsentValue(config: Pick<ConsentConfig, 'cookieName' | 'version'>): string | undefined {
+export function storedConsentValue(config: Pick<ConsentConfig, 'cookieName' | 'version'> & Partial<Pick<ConsentConfig, 'maxAgeSeconds'>>): string | undefined {
   if (typeof document === 'undefined') return undefined;
   assertConsentConfig({ cookieName: config.cookieName });
   const cookie = cookieValue(config.cookieName);
   if (cookie === undefined) return undefined;
   try {
     const latest = localStorage.getItem(config.cookieName);
-    if (latest && latest !== cookie && readConsent(latest, config)) return latest;
+    if (latest && latest !== cookie && readConsent(latest, config) && (consentAnsweredAt(latest) ?? 0) >= (consentAnsweredAt(cookie) ?? 0)) return latest;
   } catch {
     // no storage in this browser: the cookie is all there is
   }
@@ -209,22 +245,43 @@ export function storedConsentValue(config: Pick<ConsentConfig, 'cookieName' | 'v
 }
 
 /** The visitor's stored decision in this browser, or null when undecided. */
-export function getStoredConsent(config: Pick<ConsentConfig, 'cookieName' | 'version'>): ConsentState | null {
+export function getStoredConsent(config: Pick<ConsentConfig, 'cookieName' | 'version'> & Partial<Pick<ConsentConfig, 'maxAgeSeconds'>>): ConsentState | null {
   return readConsent(storedConsentValue(config), config);
 }
 
 /**
- * The consent cookie as a server sets it on a response. Set it from the
- * server as well as from the browser: Safari cuts a cookie written by a
- * script to seven days, one set by a response keeps its full life. Readable
- * by scripts on purpose — the inline script restores the answer from it
- * before any tag loads.
+ * The consent cookie for a server to set on the response to a PAGE request,
+ * given the value that request carried — or null when it carried no answer
+ * that still counts.
+ *
+ * Why the server sets it at all: Safari cuts a cookie written by a script to
+ * seven days; one set by a response keeps its life. Why from the page
+ * request's own cookie and nothing else: the browser owns the answer. A
+ * server that sets the cookie from an answer it was sent (a record request)
+ * can have that response land after a later answer and put the older one
+ * back, with no page open to notice. The value a page request carries is the
+ * browser's own, and no script runs while the page loads.
+ *
+ * The cookie keeps the end it already had: its life is counted from the
+ * moment of the answer, not from this renewal. A value with no moment in it
+ * (from before 0.3) is given this one. Readable by scripts on purpose — the
+ * inline script restores the answer from it before any tag loads.
  */
-export function consentCookie(state: ConsentState, config: ConsentConfig, opts: { secure: boolean }) {
+export function renewedConsentCookie(
+  value: string | undefined | null,
+  config: Pick<ConsentConfig, 'cookieName' | 'version' | 'maxAgeSeconds'>,
+  opts: { secure: boolean; now?: number },
+): { name: string; value: string; options: { path: '/'; maxAge: number; sameSite: 'lax'; secure: boolean } } | null {
   assertConsentConfig(config);
+  const now = opts.now ?? Date.now();
+  const state = readConsent(value, config, now);
+  if (!state || !value) return null;
+  const answeredAt = consentAnsweredAt(value) ?? now;
+  const maxAge = Math.floor((answeredAt + config.maxAgeSeconds * 1000 - now) / 1000);
+  if (maxAge <= 0) return null;
   return {
     name: config.cookieName,
-    value: serializeConsent(state, config),
-    options: { path: '/', maxAge: config.maxAgeSeconds, sameSite: 'lax' as const, secure: opts.secure },
+    value: consentAnsweredAt(value) === null ? `${value}t${Math.floor(now)}` : value,
+    options: { path: '/', maxAge, sameSite: 'lax', secure: opts.secure },
   };
 }

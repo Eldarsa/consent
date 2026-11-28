@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   assertConsentConfig,
-  consentCookie,
+  consentAnsweredAt,
+  renewedConsentCookie,
   effectiveConsent,
   consentModeParams,
   defaultSignal,
@@ -19,23 +20,39 @@ afterEach(() => {
   delete g.document;
 });
 
-describe('cookie format', () => {
-  it('round-trips every combination', () => {
+const NOW = 1_800_000_000_000;
+
+describe('the stored value', () => {
+  it('round-trips every combination, with the moment of the answer', () => {
     for (const analytics of [true, false])
-      for (const marketing of [true, false])
-        expect(readConsent(serializeConsent({ analytics, marketing }, config), config)).toEqual({ analytics, marketing });
+      for (const marketing of [true, false]) {
+        const value = serializeConsent({ analytics, marketing }, config, NOW);
+        expect(readConsent(value, config, NOW)).toEqual({ analytics, marketing });
+        expect(consentAnsweredAt(value)).toBe(NOW);
+      }
+    expect(serializeConsent({ analytics: true, marketing: false }, config, NOW)).toBe(`a1m0v3t${NOW}`);
   });
   it('rejects garbage and undefined', () => {
-    for (const value of [undefined, null, 'a1', 'a2m0', 'a1m0x', 'a1m0v', 'a1m0v3 ']) expect(readConsent(value, config), String(value)).toBeNull();
+    for (const value of [undefined, null, 'a1', 'a2m0', 'a1m0x', 'a1m0v', 'a1m0v3 ', 'a1m0v3t', 'a1m0v3t12x']) {
+      expect(readConsent(value, config), String(value)).toBeNull();
+      expect(consentAnsweredAt(value), String(value)).toBeNull();
+    }
   });
-  it('carries the version it was answered under; an answer without one is version 1', () => {
-    expect(serializeConsent({ analytics: true, marketing: false }, config)).toBe('a1m0v3');
-    expect(readConsent('a1m0v4', config)).toEqual({ analytics: true, marketing: false });
+  it('an answer from before versions, or before moments, still counts', () => {
     expect(readConsent('a1m0', { version: 1 })).toEqual({ analytics: true, marketing: false });
+    expect(readConsent('a1m0v4', config)).toEqual({ analytics: true, marketing: false });
+    expect(consentAnsweredAt('a1m0v4')).toBeNull();
   });
   it('an answer to an older version no longer counts: the visitor is asked again', () => {
     expect(readConsent('a1m1v2', config)).toBeNull();
     expect(readConsent('a1m1', config)).toBeNull();
+  });
+  it('an answer ends when its life is over, counted from the moment it was given', () => {
+    const value = serializeConsent({ analytics: true, marketing: true }, config, NOW);
+    expect(readConsent(value, config, NOW + 999_999)).not.toBeNull();
+    expect(readConsent(value, config, NOW + 1_000_000)).toBeNull();
+    // A reader that is not told how long answers stand cannot end one.
+    expect(readConsent(value, { version: 3 }, NOW + 10 ** 12)).not.toBeNull();
   });
 });
 
@@ -76,17 +93,40 @@ describe('getStoredConsent', () => {
     expect(getStoredConsent(config)).toBeNull();
     g.document = { cookie: 'other=1; site_consent=a1m0v3; x=y' };
     expect(getStoredConsent(config)).toEqual({ analytics: true, marketing: false });
+    g.document = { cookie: `site_consent=${serializeConsent({ analytics: true, marketing: false }, config)}` };
+    expect(getStoredConsent(config)).toEqual({ analytics: true, marketing: false });
     // Another site's cookie, or a longer name ending in ours, is not ours.
     g.document = { cookie: 'pz_consent=a1m1v3; my_site_consent=a1m1v3' };
     expect(getStoredConsent(config)).toBeNull();
   });
 });
 
-it('the server sets the same cookie, readable by scripts, for the whole period', () => {
-  expect(consentCookie({ analytics: true, marketing: true }, config, { secure: true })).toEqual({
-    name: 'site_consent',
-    value: 'a1m1v3',
-    options: { path: '/', maxAge: 1000, sameSite: 'lax', secure: true },
+describe('renewedConsentCookie: the server sends back what the page request carried', () => {
+  const value = serializeConsent({ analytics: true, marketing: false }, config, NOW);
+
+  it('the same value, readable by scripts, for what is LEFT of the answer’s life — renewing never extends it', () => {
+    expect(renewedConsentCookie(value, config, { secure: true, now: NOW })).toEqual({
+      name: 'site_consent',
+      value,
+      options: { path: '/', maxAge: 1000, sameSite: 'lax', secure: true },
+    });
+    expect(renewedConsentCookie(value, config, { secure: false, now: NOW + 400_000 })!.options).toMatchObject({ maxAge: 600, secure: false });
+    // Renewed a thousand times, it still ends when it would have.
+    expect(renewedConsentCookie(value, config, { secure: true, now: NOW + 999_500 })).toBeNull();
+    expect(renewedConsentCookie(value, config, { secure: true, now: NOW + 2_000_000 })).toBeNull();
+  });
+
+  it('nothing to renew: no cookie, junk, or an answer to an older version', () => {
+    for (const none of [undefined, null, '', 'junk', 'a1m1v2', `a1m1v2t${NOW}`]) expect(renewedConsentCookie(none, config, { secure: true, now: NOW }), String(none)).toBeNull();
+  });
+
+  it('a value from before answers carried their moment is given this one, once', () => {
+    const first = renewedConsentCookie('a1m0v3', config, { secure: true, now: NOW })!;
+    expect(first.value).toBe(`a1m0v3t${NOW}`);
+    expect(first.options.maxAge).toBe(1000);
+    const later = renewedConsentCookie(first.value, config, { secure: true, now: NOW + 300_000 })!;
+    expect(later.value).toBe(first.value);
+    expect(later.options.maxAge).toBe(700);
   });
 });
 
@@ -124,6 +164,6 @@ describe('assertConsentConfig', () => {
   it('the readers refuse a name that is not a plain name instead of building a broken pattern from it', () => {
     g.document = { cookie: 'x=1' };
     expect(() => getStoredConsent({ cookieName: 'a(b', version: 1 })).toThrow(/plain name/);
-    expect(() => consentCookie({ analytics: true, marketing: true }, { ...config, cookieName: 'a b' }, { secure: true })).toThrow(/plain name/);
+    expect(() => renewedConsentCookie('a1m1v3', { ...config, cookieName: 'a b' }, { secure: true })).toThrow(/plain name/);
   });
 });
