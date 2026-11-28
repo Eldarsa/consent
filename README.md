@@ -24,7 +24,7 @@ code that reads it.
 
 | Module | What it does |
 | --- | --- |
-| `state` | The answer `{ analytics, marketing }`, its cookie value (`a1m0v1`), the version rule, Google Consent Mode v2 signals, `effectiveConsent` (what applies to a visitor now: the answer, else the model's rule, with Global Privacy Control), the cookie as a server sets it, `assertConsentConfig` |
+| `state` | The answer `{ analytics, marketing }`, its stored value (`a1m0v1t…`: purposes, version, the moment it was given), the version rule, Google Consent Mode v2 signals, `effectiveConsent` (what applies to a visitor now: the answer, else the model's rule, with Global Privacy Control), `renewedConsentCookie` (how a server renews the cookie), `assertConsentConfig` |
 | `inline-script` | The `<head>` script: Consent Mode default, then the stored answer, before the tag manager loads |
 | `controller` | `createConsent(config, hooks)`: the one place an answer is applied — Consent Mode update → the site's hooks → cookies of a refused purpose removed → cookie and memory written → subscribers. `start(model)` at page start; answers from other tabs; a failing hook never stops a decision |
 | `cookies` | Which cookies to expire for a refused purpose, on the host and its parent domains |
@@ -50,11 +50,11 @@ export const consent = createConsent(CONSENT, {
   // Other tools that follow consent. Runs on every decision and at page start.
   onApply: (state) => (state.analytics ? analytics.optIn() : analytics.optOut()),
   // Return the fetch promise: a network failure or a response that is not ok goes to onError.
-  record: (state, source) =>
+  record: (state, source, answeredAt) =>
     fetch('/api/consent', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ ...state, source }),
+      body: JSON.stringify({ ...state, source, answeredAt }),
       keepalive: true,
     }),
   // A hook threw, the record was not taken, storage was refused. The answer was applied all the same.
@@ -74,8 +74,8 @@ import { consentDefaultScript } from '@venturetime/consent';
 'use client';
 import { useConsentBanner } from '@venturetime/consent/react';
 
-// Once, before optional SDKs initialise: a Consent Mode default exists, a
-// cookie a late server response got wrong is put right, and onApply runs
+// Once, before optional SDKs initialise: a Consent Mode default exists, an
+// out-of-date cookie is put right, and onApply runs
 // with what applies to this visitor — answered or not.
 consent.start('opt-in');
 
@@ -94,11 +94,16 @@ export function Banner() {
 ```
 
 ```ts
-// POST /api/consent — the record, and the cookie from the server
-import { consentCookie } from '@venturetime/consent';
+// Middleware, on page requests: the server renews the cookie the request carried.
+import { renewedConsentCookie } from '@venturetime/consent';
 
-const cookie = consentCookie(state, CONSENT, { secure: true });
-// store one row per answer, then set cookie.name / cookie.value / cookie.options on the response
+const renewed = renewedConsentCookie(request.cookies.get(CONSENT.cookieName)?.value, CONSENT, { secure: true });
+if (renewed) response.cookies.set(renewed.name, renewed.value, renewed.options);
+```
+
+```ts
+// POST /api/consent — the record, and nothing else
+// Store one row per answer, with the moment it was given. Do NOT set the consent cookie here.
 ```
 
 ## What a site brings
@@ -116,15 +121,18 @@ const cookie = consentCookie(state, CONSENT, { secure: true });
 5. **A "Cookie settings" link** on every page that calls
    `consent.openSettings()`.
 6. **A server route** that the `record` hook posts to. It stores one row per
-   answer (who, market, language, choices, version, time) and sets the cookie
-   again with `consentCookie(...)`: Safari cuts a cookie written by a script
-   to seven days, one set by a response keeps its full life. The route must
-   refuse a request from another origin — its response sets the cookie that
-   says what the visitor agreed to.
-7. **Hooks** for anything else that follows the answer (`onApply`: product
+   answer (who, market, language, choices, version, and the moment the
+   answer was given — requests can arrive out of order, the moment puts them
+   back). It must **not** set the consent cookie.
+7. **Cookie renewal in the middleware**, on page requests:
+   `renewedConsentCookie(the cookie the request carried, CONFIG, …)`. Safari
+   cuts a cookie written by a script to seven days; one set by a response
+   keeps its life. Renewal never extends an answer: its life is counted from
+   the moment it was given.
+8. **Hooks** for anything else that follows the answer (`onApply`: product
    analytics opt-in and opt-out), and `onError` wired to the site's
    monitoring.
-8. **One call at page start**, `consent.start(model)`, before optional SDKs
+9. **One call at page start**, `consent.start(model)`, before optional SDKs
    initialise. On the server, read the cookie with
    `effectiveConsent(readConsent(cookie, CONFIG), model, request has Sec-GPC: 1, CONFIG)`.
 
@@ -136,7 +144,8 @@ const cookie = consentCookie(state, CONSENT, { secure: true });
    (`analytics_storage`, `ad_storage`). A tag that fires without one is not
    stopped by any banner.
 3. Add the config, the controller, the inline script in `<head>` before the
-   tag manager, the banner, the settings link, the route and the table.
+   tag manager, the banner, the settings link, the record route and its
+   table, and the cookie renewal in the middleware.
 4. If the site had a vendor banner whose answers should carry over, read the
    vendor's cookie once in an inline script before `consentDefaultScript`,
    write this cookie, and remove the vendor's. Otherwise visitors are asked
@@ -150,28 +159,47 @@ const cookie = consentCookie(state, CONSENT, { secure: true });
 
 ## What it guarantees, and what it does not
 
-**An older answer cannot come back.** The server sets the cookie when it has
-recorded an answer, and responses can arrive out of order: a slow "yes"
-landing after a quick "no", in this tab or another. Every answer is also kept
-in `localStorage` under the cookie's name, which no response can write. When
-the two disagree, that memory wins: as the late response lands if the page is
-still open, otherwise in the inline script of the next page load, before any
-tag runs, and the cookie is rewritten so the server reads the right answer
-too. The memory only corrects a cookie that exists — when the cookie ends
-(expired, cleared), so does the answer.
+**The browser owns the answer; the server only renews what the browser sent
+it.** The moment a visitor answers, the page writes the cookie. No request
+that carries an answer to the server gets to set the cookie from it, because
+its response could land after a later answer — with no page open to notice —
+and put the older one back. The server sets the cookie in one place only: on
+the response to a page request, with the value that request itself carried.
+So the first request after any sequence of answers already carries the last
+one.
 
-**A failing hook cannot stop a decision.** If `onApply`, a subscriber or
-`record` throws, the answer is still stored, cleaned up after, announced and
-recorded. The failure goes to `onError`.
+**Two copies, and the later one is the answer.** One case is left where a
+response can land out of date: a page request already on its way from one
+tab while the visitor answers in another. Every answer is therefore also
+kept in `localStorage` under the cookie's name, and both copies carry the
+moment of the answer. When they differ, the later one is read — by the
+inline script, before any tag runs — and the cookie is rewritten with it.
+The memory only corrects a cookie that exists.
+
+**An answer ends on time.** Its life is counted from the moment it was
+given. Renewing or repairing the cookie gives it what is left, never a fresh
+term, and an answer past its life counts for nothing in either copy.
+
+**Nothing a site or a browser throws can stop a decision.** If `onApply`, a
+subscriber or `record` throws, or the browser refuses a cookie or storage
+write, every other step still runs: the tags are told, the tools are told,
+the record is sent. The failure goes to `onError`; step `'storage'` means the
+answer is in force on this page but may not have been kept.
 
 **Tabs agree.** An answer in one tab reaches the tags, `onApply` and the
-banner in every other tab of the site at once.
+banner in every other tab of the site at once. It travels by the memory's
+`storage` event, so in a browser that refuses `localStorage` each tab catches
+up on its next page load.
 
 **Global Privacy Control**, in an `opt-out` model: marketing is off for as
-long as the browser sends the signal, also over a stored yes
-(`globalPrivacyControl: 'answer-wins'` in the config reverses that; decide it
-per market with whoever owns its privacy policy). In an `opt-in` model the
-signal changes nothing: nothing runs without a yes, and a yes was asked for.
+long as the browser sends the signal, also over a stored yes, on every path —
+the inline script, page start, the moment of an answer, an answer from
+another tab. What the visitor said is stored and recorded as given; what the
+tags, `onApply` and subscribers get is what applies
+(`globalPrivacyControl: 'answer-wins'` in the config turns the signal's
+precedence off; decide it per market with whoever owns its privacy policy).
+In an `opt-in` model the signal changes nothing: nothing runs without a yes,
+and a yes was asked for.
 
 **What an answer is valid for:** this browser, this host, this cookie name,
 until the cookie's lifetime ends or `version` is raised. It carries no market
@@ -189,10 +217,19 @@ What it does **not** guarantee:
   denied. Check what you rely on against your own container, with nothing
   blocked.
 - **That every trace of a refused purpose is gone.** Cleanup removes cookies
-  a script can see, on the host and its parent domains, on the paths you list
-  (`/` by default). It cannot reach `HttpOnly` or server-set cookies, cookies
-  of another site in an iframe, or what a tag keeps in `localStorage` or
-  IndexedDB. Those are the site's to clean up where they exist.
+  on the host and its parent domains, on the paths you list (`/` by
+  default). A cookie listed by `pattern` has to be seen to be removed, and a
+  page only sees cookies whose path covers its own address: list a cookie on
+  another path by its exact `name` and it is removed from any page. It cannot
+  reach cookies marked `HttpOnly` (a cookie a server set without that mark is
+  an ordinary cookie), cookies of another site in an iframe, or what a tag
+  keeps in `localStorage` or IndexedDB. Those are the site's to clean up
+  where they exist.
+- **That the server never reads an out-of-date answer.** In the two-tab case
+  above, the one page request that follows carries the older cookie; the
+  page corrects it as it loads. A server that acts on consent while
+  rendering that page acts on the older answer. Read consent on the server
+  at the point of use (a checkout request), not on the page request.
 - **That a tag waits for consent at all.** A tag that does not check its
   Consent Mode signal is not stopped by any banner.
 - **That the record was written.** The answer never waits for the server.
@@ -202,17 +239,18 @@ What it does **not** guarantee:
 
 `pnpm test` runs the unit tests. `pnpm test:browser` builds the package and
 runs it in Chromium and WebKit against a small test server
-(`test/browser`): real cookies with real paths and lifetimes, a server
-response that really arrives late, leaving the page before it lands, two
-tabs, Global Privacy Control. They do not run a real tag container; that
+(`test/browser`): real cookies with real paths and lifetimes, a record that
+really arrives late, leaving the page before it lands, what the server reads
+on the next request, renewal that does not extend an answer, an answer past
+its life, two tabs, Global Privacy Control. They do not run a real tag container; that
 check belongs in each site.
 
 ## Changing this package
 
 - Nothing that only one site needs goes in here: no markup, no text, no
   cookie names, no database.
-- The cookie format and the order inside `apply` are a contract with every
-  site's stored answers and tags. Changing either is a breaking change and a
+- The stored value's format and the order inside a decision are a contract
+  with every site's stored answers and tags. Changing either is a breaking change and a
   new major version.
 - The inline script has its own copy of the cookie parser. The tests check it
   against `readConsent`; keep them in step.

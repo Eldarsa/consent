@@ -2,6 +2,7 @@ import { refusedCookieExpiries } from './cookies';
 import {
   assertConsentConfig,
   browserGpc,
+  consentAnsweredAt,
   consentModeParams,
   effectiveConsent,
   getStoredConsent,
@@ -32,20 +33,27 @@ export interface ConsentHooks {
   /**
    * Other tools that follow consent (product analytics opt-in and opt-out).
    * Runs right after the Consent Mode update on every decision, and once
-   * from `start(model)` with what applies at page start. If it throws, the
+   * from `start(model)` with what applies at page start. It is always given
+   * what APPLIES — the answer with Global Privacy Control on top in an
+   * opt-out model — exactly what the tags were given. If it throws, the
    * error goes to `onError` and the rest of the decision still happens.
    */
   onApply?: (state: ConsentState, cause: ConsentCause) => void;
   /**
-   * Tell the server a visitor answered, so it can keep the record and set
-   * the cookie from its response. Never awaited. Return the `fetch` promise:
-   * a rejection, or a response that is not `ok`, goes to `onError`.
+   * Tell the server a visitor answered, so it can keep the record. It gets
+   * the answer as given (not what Global Privacy Control makes of it), where
+   * it was given, and the moment (ms) — store the moment: requests can reach
+   * the server out of order, and it is what puts them back in order. The
+   * route must NOT set the consent cookie from this request (see
+   * renewedConsentCookie). Never awaited. Return the `fetch` promise: a
+   * rejection, or a response that is not `ok`, goes to `onError`.
    */
-  record?: (state: ConsentState, source: ConsentSource) => void | Promise<unknown>;
+  record?: (state: ConsentState, source: ConsentSource, answeredAt: number) => void | Promise<unknown>;
   /**
    * Something around a decision failed: a hook threw, the record was not
-   * taken, storage was refused. Report it to your monitoring. The decision
-   * itself was applied all the same.
+   * taken, or the browser refused a cookie or storage write ('storage': the
+   * answer is in force on this page but may not have been kept). Report it
+   * to your monitoring. Every other step of the decision still ran.
    */
   onError?: (error: unknown, step: ConsentErrorStep) => void;
 }
@@ -56,28 +64,40 @@ export interface ConsentController {
   stored(): ConsentState | null;
   /** What applies to this visitor now: the stored answer, else the model's rule, with Global Privacy Control (state.ts: effectiveConsent). */
   effective(model: ConsentModel): ConsentState;
-  /** Apply a decision everywhere: Consent Mode update → onApply → refused cookies removed → cookie and memory written → subscribers. */
+  /**
+   * Tell the controller which model this page runs under. `start(model)` and
+   * `useConsentBanner` do it; until someone has, the controller assumes
+   * 'opt-in', where Global Privacy Control changes nothing.
+   */
+  setModel(model: ConsentModel): void;
+  /**
+   * Apply an answer everywhere: Consent Mode update → onApply → refused
+   * cookies removed → cookie and memory written → subscribers. The answer is
+   * stored as given; tags, hooks and subscribers get what applies (the
+   * answer with Global Privacy Control on top in an opt-out model).
+   */
   apply(state: ConsentState): void;
   /** The visitor answered: apply it now, then tell the server (hooks.record). */
   answer(state: ConsentState, source: ConsentSource): void;
   /**
    * Call once when the page starts, before optional SDKs initialise (module
    * evaluation of the banner component is the place): makes sure a Consent
-   * Mode default exists, puts right a cookie a late server response got
-   * wrong, and runs `onApply` with what applies to this visitor, so every
+   * Mode default exists, puts right an out-of-date cookie (reconcile), and
+   * runs `onApply` with what applies to this visitor, so every
    * tool starts from the same decision the tags did. Returns that decision.
    */
   start(model: ConsentModel): ConsentState;
   /** Push an all-denied default (and the stored answer) if the data layer holds none yet. `start` does this too. */
   ensureDefault(): void;
   /**
-   * Put the cookie back in line with the latest answer this browser
-   * remembers, if a late server response replaced it. True when it had to.
-   * Runs by itself at start and after every record; call it yourself after
-   * any other request whose response may set the consent cookie.
+   * Put the cookie back in line with a later answer this browser remembers
+   * (a page response that was already on its way when the visitor answered
+   * in another tab). True when it had to. Runs by itself at start.
    */
   reconcile(): boolean;
-  /** Hear every applied decision, from this tab or another. Returns the unsubscribe. */
+  /** Stop listening for answers from other tabs and drop every subscriber. For a controller that is thrown away (tests, hot reload); a site's one controller never needs it. */
+  dispose(): void;
+  /** Hear every decision as it applies, from this tab or another. Returns the unsubscribe. */
   subscribe(listener: (state: ConsentState) => void): () => void;
   /** "Cookie settings" was pressed: ask the banner to open its choices. */
   openSettings(): void;
@@ -133,15 +153,23 @@ export function createConsent(config: ConsentConfig, hooks: ConsentHooks = {}): 
     }
   };
 
-  const cookieLine = (value: string) => `${config.cookieName}=${value}; path=/; max-age=${config.maxAgeSeconds}; samesite=lax`;
+  let model: ConsentModel = 'opt-in';
+  const applies = (answer: ConsentState | null) => effectiveConsent(answer, model, browserGpc(), config);
+
+  /** The cookie for a value, lasting what is left of that answer's life. */
+  const cookieLine = (value: string) => {
+    const answeredAt = consentAnsweredAt(value);
+    const maxAge = answeredAt === null ? config.maxAgeSeconds : Math.max(1, Math.floor((answeredAt + config.maxAgeSeconds * 1000 - Date.now()) / 1000));
+    return `${config.cookieName}=${value}; path=/; max-age=${maxAge}; samesite=lax`;
+  };
   const rawCookie = () => document.cookie.match(new RegExp(`(?:^|; )${config.cookieName}=([^;]*)`))?.[1];
 
-  /** Keep the latest answer where no server response can overwrite it (state.ts: storedConsentValue). */
+  /** Keep the answer in the browser's own memory too (state.ts: storedConsentValue). Other tabs hear of it through this write. */
   function remember(value: string): void {
     try {
       localStorage.setItem(config.cookieName, value);
     } catch (error) {
-      // An older answer left there would outrank the cookie written now: take it away.
+      // An older answer left there could be taken for the latest: take it away.
       try {
         localStorage.removeItem(config.cookieName);
       } catch {
@@ -157,42 +185,57 @@ export function createConsent(config: ConsentConfig, hooks: ConsentHooks = {}): 
       const cookie = rawCookie();
       const latest = localStorage.getItem(config.cookieName);
       if (!latest) return false;
-      if (cookie === undefined) {
-        // The cookie ended (expired, cleared): so does the answer.
+      if (cookie === undefined || !readConsent(latest, config)) {
+        // The cookie ended (expired, cleared), or the memory is past its own life: so is the answer.
         localStorage.removeItem(config.cookieName);
         return false;
       }
-      if (latest === cookie || !readConsent(latest, config)) return false;
+      if (latest === cookie || (consentAnsweredAt(latest) ?? 0) < (consentAnsweredAt(cookie) ?? 0)) return false;
       document.cookie = cookieLine(latest);
       return true;
-    } catch {
+    } catch (error) {
+      report(error, 'storage');
       return false;
     }
   }
 
-  function decide(state: ConsentState, cause: ConsentCause, persist: boolean): void {
-    if (typeof window === 'undefined') return;
+  /**
+   * One decision, start to finish. `answer` is what the visitor said; what
+   * the tags, the hooks and the subscribers get is what applies. Nothing a
+   * browser or a site can throw here stops the steps after it.
+   */
+  function decide(answer: ConsentState, cause: ConsentCause, persist: boolean): number {
+    const answeredAt = Date.now();
+    if (typeof window === 'undefined') return answeredAt;
+    const state = applies(answer);
     pushGtagCommand('consent', 'update', consentModeParams(state));
     guarded('onApply', () => hooks.onApply?.(state, cause));
     if (persist) {
-      const hostname = (window as unknown as DataLayerWindow).location?.hostname ?? '';
-      for (const expiry of refusedCookieExpiries(document.cookie, state, hostname, config.optionalCookies)) document.cookie = expiry;
-      const value = serializeConsent(state, config);
-      document.cookie = cookieLine(value);
+      guarded('storage', () => {
+        const hostname = (window as unknown as DataLayerWindow).location?.hostname ?? '';
+        for (const expiry of refusedCookieExpiries(document.cookie, state, hostname, config.optionalCookies)) document.cookie = expiry;
+      });
+      const value = serializeConsent(answer, config, answeredAt);
+      guarded('storage', () => {
+        document.cookie = cookieLine(value);
+      });
       remember(value);
     }
     listeners.forEach((listener) => guarded('subscriber', () => listener(state)));
+    return answeredAt;
   }
 
   // An answer in another tab of this site: this tab's tags and tools follow
-  // it at once. The cookie and the memory were written there.
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('storage', (event) => {
-      if (event.key !== config.cookieName || !event.newValue) return;
-      const state = readConsent(event.newValue, config);
-      if (state) decide(state, 'other-tab', false);
-    });
-  }
+  // it at once. The cookie and the memory were written there. It travels by
+  // the memory's `storage` event, so a browser that refuses localStorage
+  // keeps its tabs apart until each next loads a page.
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== config.cookieName || !event.newValue) return;
+    const answer = readConsent(event.newValue, config);
+    if (answer) decide(answer, 'other-tab', false);
+  };
+  const listens = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+  if (listens) window.addEventListener('storage', onStorage);
 
   function ensureDefault(): void {
     if (typeof window === 'undefined') return;
@@ -214,24 +257,31 @@ export function createConsent(config: ConsentConfig, hooks: ConsentHooks = {}): 
       security_storage: 'granted',
       wait_for_update: 500,
     });
+    // What applies, not the bare answer: the inline script would have put
+    // Global Privacy Control on top in an opt-out model, so this does too.
     const stored = getStoredConsent(config);
-    if (stored) pushGtagCommand('consent', 'update', consentModeParams(stored));
+    if (stored || (model === 'opt-out' && browserGpc())) pushGtagCommand('consent', 'update', consentModeParams(applies(stored)));
   }
-
-  const effective = (model: ConsentModel) => effectiveConsent(getStoredConsent(config), model, browserGpc(), config);
 
   return {
     config,
     stored: () => getStoredConsent(config),
-    effective,
-    apply: (state) => decide(state, 'answer', true),
-    answer(state, source) {
-      decide(state, 'answer', true);
-      // Nothing waits on the server. Whatever it answers, and in whatever
-      // order its answers arrive, the cookie ends up as the latest answer.
+    effective(forModel) {
+      return effectiveConsent(getStoredConsent(config), forModel, browserGpc(), config);
+    },
+    setModel(next) {
+      model = next;
+    },
+    apply(answer) {
+      decide(answer, 'answer', true);
+    },
+    answer(answer, source) {
+      const answeredAt = decide(answer, 'answer', true);
+      // Nothing waits on the server, and nothing the server answers changes
+      // the stored answer: it only keeps the record.
       let sent: void | Promise<unknown> = undefined;
       try {
-        sent = hooks.record?.(state, source);
+        sent = hooks.record?.(answer, source, answeredAt);
       } catch (error) {
         report(error, 'record');
       }
@@ -240,19 +290,22 @@ export function createConsent(config: ConsentConfig, hooks: ConsentHooks = {}): 
           const r = response as { ok?: unknown; status?: unknown } | null | undefined;
           if (r && typeof r === 'object' && r.ok === false) throw new Error(`consent record was refused${typeof r.status === 'number' ? ` (${r.status})` : ''}`);
         })
-        .catch((error) => report(error, 'record'))
-        .then(() => {
-          reconcile();
-        });
+        .catch((error) => report(error, 'record'));
     },
-    start(model) {
+    start(forModel) {
+      model = forModel;
       ensureDefault();
-      const state = effective(model);
+      const state = applies(getStoredConsent(config));
       if (typeof window !== 'undefined') guarded('onApply', () => hooks.onApply?.(state, 'start'));
       return state;
     },
     ensureDefault,
     reconcile,
+    dispose() {
+      if (listens) window.removeEventListener('storage', onStorage);
+      listeners.clear();
+      settingsListeners.clear();
+    },
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);

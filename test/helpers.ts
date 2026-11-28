@@ -16,6 +16,10 @@ export interface FakeBrowser {
   otherTab(key: string, value: string): void;
   /** Make the next localStorage.setItem throw (quota, blocked). */
   failNextStore(): void;
+  /** Make every `document.cookie = …` throw from now on (a browser that refuses cookie access). */
+  failCookieWrites(): void;
+  /** How many `storage` listeners are registered. */
+  storageListenerCount(): number;
   uninstall(): void;
 }
 
@@ -30,12 +34,14 @@ export function installBrowser(opts: { cookies?: string; hostname?: string; gpc?
   const dataLayer: unknown[] = [];
   const storageListeners: ((event: { key: string; newValue: string | null }) => void)[] = [];
   let failStore = false;
+  let failCookies = false;
 
   const document = {
     get cookie() {
       return [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
     },
     set cookie(line: string) {
+      if (failCookies) throw new Error('SecurityError: cookies are refused');
       writes.push(line);
       const [pair] = line.split(';');
       const name = pair.slice(0, pair.indexOf('='));
@@ -61,6 +67,10 @@ export function installBrowser(opts: { cookies?: string; hostname?: string; gpc?
     addEventListener: (type: string, listener: (event: { key: string; newValue: string | null }) => void) => {
       if (type === 'storage') storageListeners.push(listener);
     },
+    removeEventListener: (type: string, listener: (event: { key: string; newValue: string | null }) => void) => {
+      const at = storageListeners.indexOf(listener);
+      if (type === 'storage' && at >= 0) storageListeners.splice(at, 1);
+    },
   };
   g.document = document;
   if (opts.storage !== false) g.localStorage = localStorage;
@@ -81,6 +91,10 @@ export function installBrowser(opts: { cookies?: string; hostname?: string; gpc?
     failNextStore: () => {
       failStore = true;
     },
+    failCookieWrites: () => {
+      failCookies = true;
+    },
+    storageListenerCount: () => storageListeners.length,
     uninstall() {
       g.window = previous.window;
       g.document = previous.document;
@@ -95,3 +109,8 @@ export function installBrowser(opts: { cookies?: string; hostname?: string; gpc?
 export const settle = async () => {
   for (let i = 0; i < 5; i++) await Promise.resolve();
 };
+
+/** A stored value without its moment: "a1m0v1t1764342000000" → "a1m0v1". */
+export const flags = (value: string | undefined | null) => value?.replace(/t\d+$/, '');
+/** The max-age a cookie write asked for, in seconds. */
+export const maxAgeOf = (line: string) => Number(line.match(/max-age=(\d+)/)?.[1]);

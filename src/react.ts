@@ -53,6 +53,9 @@ export function useConsentBanner<T extends HTMLElement = HTMLDivElement>(consent
   const [choice, setChoiceState] = useState<ConsentState>({ analytics: false, marketing: false });
 
   useEffect(() => {
+    // The controller applies every answer under the page's model (Global
+    // Privacy Control in an opt-out one); the banner is what knows it.
+    consent.setModel(model);
     if (!consent.stored() && model === 'opt-in') setView('ask');
   }, [consent, model]);
 

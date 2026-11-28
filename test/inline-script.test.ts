@@ -67,7 +67,9 @@ describe('inline consent script', () => {
   });
 
   it('reads the cookie exactly as readConsent does, version and all', () => {
-    for (const value of ['a1m0', 'a1m1v1', 'a0m1v2', 'a1m1v5', 'a1m0x', 'a1m0v', 'a2m0', 'junk', '']) {
+    const t = Date.now();
+    // config.maxAgeSeconds is 1000: a value answered 2000 s ago is past its life.
+    for (const value of ['a1m0', 'a1m1v1', 'a0m1v2', 'a1m1v5', 'a1m0x', 'a1m0v', 'a2m0', 'junk', '', `a1m0v2t${t}`, `a1m1v2t${t - 2_000_000}`, `a1m1v1t${t}`, 'a1m1v2t', 'a1m1v2t12x']) {
       const state = readConsent(value, config);
       expect(updates(run(`site_consent=${value}; other=1`)), value).toEqual(state ? [['consent', 'update', consentModeParams(state)]] : []);
     }
@@ -108,27 +110,62 @@ describe('Global Privacy Control, in an opt-out site', () => {
   });
 });
 
-describe('an older answer put back by a late server response', () => {
-  it("the browser's memory of the latest answer decides, and the cookie is rewritten with it before any tag loads", () => {
-    const { updates: sent, writes } = load('site_consent=a1m1v2; other=1', { memory: 'a0m0v2' });
-    expect(sent).toEqual([['consent', 'update', consentModeParams({ analytics: false, marketing: false })]]);
-    expect(writes).toEqual(['site_consent=a0m0v2; path=/; max-age=1000; samesite=lax']);
+describe('two copies of an answer: the later one is the answer', () => {
+  const t = Date.now();
+  const at = (flags: string, agoSeconds: number) => `${flags}t${t - agoSeconds * 1000}`;
+  const maxAge = (line: string) => Number(line.match(/max-age=(\d+)/)![1]);
+  const NO = [['consent', 'update', consentModeParams({ analytics: false, marketing: false })]];
+  const YES = [['consent', 'update', consentModeParams({ analytics: true, marketing: true })]];
+
+  it("the browser's memory holds a later answer than the cookie: it decides, and the cookie is rewritten with it before any tag loads", () => {
+    const { updates: sent, writes } = load(`site_consent=${at('a1m1v2', 50)}; other=1`, { memory: at('a0m0v2', 10) });
+    expect(sent).toEqual(NO);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toContain(`site_consent=${at('a0m0v2', 10)}; path=/; max-age=`);
+    // What is left of THAT answer's life (1000 s, answered 10 s ago), not a fresh one.
+    expect(maxAge(writes[0])).toBeGreaterThanOrEqual(988);
+    expect(maxAge(writes[0])).toBeLessThanOrEqual(990);
+  });
+
+  it('a memory OLDER than the cookie corrects nothing: the cookie is the later answer', () => {
+    expect(load(`site_consent=${at('a0m0v2', 10)}`, { memory: at('a1m1v2', 50) })).toMatchObject({ updates: NO, writes: [] });
   });
 
   it('agreeing memory, no memory, no storage: the cookie is read and nothing is written', () => {
-    for (const memory of ['a1m1v2', null, undefined]) {
-      const { updates: sent, writes } = load('site_consent=a1m1v2', { memory });
-      expect(sent, String(memory)).toEqual([['consent', 'update', consentModeParams({ analytics: true, marketing: true })]]);
-      expect(writes, String(memory)).toHaveLength(0);
-    }
+    for (const memory of [at('a1m1v2', 10), null, undefined]) expect(load(`site_consent=${at('a1m1v2', 10)}`, { memory }), String(memory)).toMatchObject({ updates: YES, writes: [] });
+  });
+
+  it('an answer past its life counts for nothing, in the cookie or in the memory', () => {
+    // The cookie is past its life: the visitor has not answered, as far as any tag is concerned.
+    expect(load(`site_consent=${at('a1m1v2', 2000)}`)).toMatchObject({ updates: [], writes: [] });
+    // A memory past its life cannot correct a current cookie.
+    expect(load(`site_consent=${at('a0m0v2', 10)}`, { memory: at('a1m1v2', 2000) })).toMatchObject({ updates: NO, writes: [] });
   });
 
   it('the memory never brings back an answer whose cookie has ended, and junk or an older version corrects nothing', () => {
-    expect(load('', { memory: 'a1m1v2' })).toMatchObject({ updates: [], writes: [] });
-    for (const memory of ['a1m1v1', 'junk', 'a1m1v2; path=/evil']) {
-      const { updates: sent, writes } = load('site_consent=a0m0v2', { memory });
-      expect(sent, memory).toEqual([['consent', 'update', consentModeParams({ analytics: false, marketing: false })]]);
-      expect(writes, memory).toHaveLength(0);
-    }
+    expect(load('', { memory: at('a1m1v2', 10) })).toMatchObject({ updates: [], writes: [] });
+    for (const memory of [at('a1m1v1', 1), 'junk', `${at('a1m1v2', 1)}; path=/evil`]) expect(load(`site_consent=${at('a0m0v2', 10)}`, { memory }), memory).toMatchObject({ updates: NO, writes: [] });
+  });
+
+  it('values from before answers carried their moment: a differing memory still corrects, for a full life', () => {
+    const { updates: sent, writes } = load('site_consent=a1m1v2', { memory: 'a0m0v2' });
+    expect(sent).toEqual(NO);
+    expect(writes).toEqual(['site_consent=a0m0v2; path=/; max-age=1000; samesite=lax']);
+  });
+
+  it('for every pair of cookie and memory, the script reads what getStoredConsent reads', async () => {
+    const { getStoredConsent } = await import('../src');
+    const values = ['', 'a1m1v2', 'a0m0v2', at('a1m1v2', 50), at('a0m0v2', 10), at('a1m0v2', 2000), at('a1m1v1', 5), 'junk'];
+    const g = globalThis as unknown as { document?: unknown; localStorage?: unknown };
+    for (const cookie of values)
+      for (const memory of values) {
+        g.document = { cookie: cookie ? `site_consent=${cookie}` : '' };
+        g.localStorage = { getItem: () => memory || null };
+        const state = getStoredConsent(config);
+        delete g.document;
+        delete g.localStorage;
+        const sent = load(cookie ? `site_consent=${cookie}` : '', { memory: memory || null }).updates;
+        expect(sent, `cookie=${cookie} memory=${memory}`).toEqual(state ? [['consent', 'update', consentModeParams(state)]] : []);
+      }
   });
 });
