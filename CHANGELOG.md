@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.2
+
+- **No report for a browser without `localStorage`.** A visitor whose
+  browser blocks site data makes every touch of `localStorage` throw
+  `SecurityError`. The controller reported that as a `'storage'` error on
+  every page load (from `start()` → `reconcile()`) and on every answer, yet
+  nothing was wrong: the memory is only an extra copy for other tabs, and
+  the cookie carries the answer. Such a browser is now simply a browser
+  without the memory, as `getStoredConsent` already treated it. Seen live on
+  one site, 2026-11-29.
+- **A report when the answer was really not kept.** After writing the
+  consent cookie the controller reads it back. A browser that blocks cookies
+  drops the write without an error, and a second cookie of the same name on
+  another path or domain can shadow it; either way the next page would not
+  have the answer. That now goes to `onError` with step `'storage'`, once
+  per answer, never on page load.
+- Nothing to change in a site.
+
 ## 0.3.1
 
 - **One Consent Mode default per page.** The head script no longer pushes a

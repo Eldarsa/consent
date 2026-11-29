@@ -229,7 +229,7 @@ describe('two copies of an answer: the later one is the answer', () => {
     expect(consent.stored()).toEqual(NO);
   });
 
-  it('when the memory cannot be written, an older one is removed, so it cannot be taken for the latest; the failure is reported', () => {
+  it('when the memory cannot be written, an older one is removed, so it cannot be taken for the latest; the cookie was kept, so nothing is reported', () => {
     b = installBrowser({ cookies: `site_consent=${stored('a1m1v1', DAY)}` });
     b.store.set('site_consent', stored('a1m1v1', DAY));
     const onError = vi.fn();
@@ -238,15 +238,58 @@ describe('two copies of an answer: the later one is the answer', () => {
     consent.apply(NO);
     expect(b.store.has('site_consent')).toBe(false);
     expect(consent.stored()).toEqual(NO);
-    expect(onError).toHaveBeenCalledWith(expect.any(Error), 'storage');
+    expect(onError).not.toHaveBeenCalled();
   });
 
   it('a browser with no storage at all works on the cookie alone', () => {
     b = installBrowser({ storage: false });
-    const consent = createConsent(config);
+    const onError = vi.fn();
+    const consent = createConsent(config, { onError });
     expect(() => consent.apply(YES)).not.toThrow();
     expect(consent.stored()).toEqual(YES);
     expect(consent.reconcile()).toBe(false);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('site data blocked (touching localStorage throws SecurityError): page start, an answer and the next page work on the cookie alone, and nothing is reported', () => {
+    b = installBrowser({ storage: 'blocked' });
+    const onError = vi.fn();
+    const onApply = vi.fn();
+    const consent = createConsent(config, { onError, onApply });
+    expect(consent.start('opt-in')).toEqual(NO);
+    expect(consent.reconcile()).toBe(false);
+    consent.answer(YES, 'banner');
+    expect(flags(b.jar.get('site_consent'))).toBe('a1m1v1');
+    expect(consent.stored()).toEqual(YES);
+    // The next page in this browser.
+    const next = createConsent(config, { onError });
+    expect(next.start('opt-in')).toEqual(YES);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('a browser that blocks cookies without a word: the answer is in force on this page, and the site is told it was not kept — once per answer, never on page start', () => {
+    b = installBrowser();
+    b.dropCookieWrites();
+    const onError = vi.fn();
+    const heard = vi.fn();
+    const consent = createConsent(config, { onError });
+    consent.subscribe(heard);
+    consent.start('opt-in');
+    expect(onError).not.toHaveBeenCalled();
+    consent.answer(NO, 'banner');
+    expect(b.commands().at(-1)).toEqual(['consent', 'update', consentModeParams(NO)]);
+    expect(heard).toHaveBeenCalledWith(NO);
+    expect(onError.mock.calls.map(([e, step]) => [String(e), step])).toEqual([['Error: the browser did not keep the consent cookie (site_consent)', 'storage']]);
+  });
+
+  it('a second consent cookie that this page reads first (another path or domain) is reported too: the next page would read the old answer', () => {
+    b = installBrowser({ cookies: `site_consent=${stored('a1m1v1', DAY)}` });
+    const onError = vi.fn();
+    const consent = createConsent(config, { onError });
+    // The page's write lands, but the cookie it reads back is still the other one.
+    b.dropCookieWrites();
+    consent.apply(NO);
+    expect(onError).toHaveBeenCalledWith(expect.any(Error), 'storage');
   });
 });
 

@@ -51,9 +51,16 @@ export interface ConsentHooks {
   record?: (state: ConsentState, source: ConsentSource, answeredAt: number) => void | Promise<unknown>;
   /**
    * Something around a decision failed: a hook threw, the record was not
-   * taken, or the browser refused a cookie or storage write ('storage': the
-   * answer is in force on this page but may not have been kept). Report it
-   * to your monitoring. Every other step of the decision still ran.
+   * taken, or the browser did not keep the answer ('storage': the answer is
+   * in force on this page, but the consent cookie was refused, or reading it
+   * back does not give the answer just written — the next page will not
+   * have it). Report it to your monitoring. Every other step of the
+   * decision still ran.
+   *
+   * A browser that offers no localStorage (site data blocked, some in-app
+   * browsers) is NOT an error: the memory is only an extra copy that lets
+   * other tabs follow, and the cookie alone carries the answer. Nothing is
+   * reported for it, on page load or on an answer.
    */
   onError?: (error: unknown, step: ConsentErrorStep) => void;
 }
@@ -165,33 +172,58 @@ export function createConsent(config: ConsentConfig, hooks: ConsentHooks = {}): 
   };
   const rawCookie = () => document.cookie.match(new RegExp(`(?:^|; )${config.cookieName}=([^;]*)`))?.[1];
 
-  /** Keep the answer in the browser's own memory too (state.ts: storedConsentValue). Other tabs hear of it through this write. */
-  function remember(value: string): void {
-    try {
-      localStorage.setItem(config.cookieName, value);
-    } catch (error) {
-      // An older answer left there could be taken for the latest: take it away.
+  /**
+   * The browser's own memory, or null where the browser offers none. Blocked
+   * site data makes even touching `localStorage` throw (SecurityError); some
+   * in-app browsers have none. Both are a kind of browser, not a failure:
+   * the cookie carries the answer, so they are never reported.
+   */
+  const memory = {
+    get(): string | null {
+      try {
+        return localStorage.getItem(config.cookieName);
+      } catch {
+        return null;
+      }
+    },
+    set(value: string): void {
+      try {
+        localStorage.setItem(config.cookieName, value);
+      } catch {
+        // Full or refused. An older answer left there could be taken for the latest: take it away.
+        memory.remove();
+      }
+    },
+    remove(): void {
       try {
         localStorage.removeItem(config.cookieName);
       } catch {
-        // storage is off altogether: nothing is remembered, so nothing can be stale
+        // no memory at all: nothing is remembered, so nothing can be stale
       }
-      report(error, 'storage');
+    },
+  };
+
+  /** The consent cookie as this page reads it back, or undefined (also where reading cookies throws). */
+  const readBack = () => {
+    try {
+      return rawCookie();
+    } catch {
+      return undefined;
     }
-  }
+  };
 
   function reconcile(): boolean {
     if (typeof document === 'undefined') return false;
+    const latest = memory.get();
+    if (!latest) return false;
+    const cookie = readBack();
+    if (cookie === undefined || !readConsent(latest, config)) {
+      // The cookie ended (expired, cleared), or the memory is past its own life: so is the answer.
+      memory.remove();
+      return false;
+    }
+    if (latest === cookie || (consentAnsweredAt(latest) ?? 0) < (consentAnsweredAt(cookie) ?? 0)) return false;
     try {
-      const cookie = rawCookie();
-      const latest = localStorage.getItem(config.cookieName);
-      if (!latest) return false;
-      if (cookie === undefined || !readConsent(latest, config)) {
-        // The cookie ended (expired, cleared), or the memory is past its own life: so is the answer.
-        localStorage.removeItem(config.cookieName);
-        return false;
-      }
-      if (latest === cookie || (consentAnsweredAt(latest) ?? 0) < (consentAnsweredAt(cookie) ?? 0)) return false;
       document.cookie = cookieLine(latest);
       return true;
     } catch (error) {
@@ -217,10 +249,17 @@ export function createConsent(config: ConsentConfig, hooks: ConsentHooks = {}): 
         for (const expiry of refusedCookieExpiries(document.cookie, state, hostname, config.optionalCookies)) document.cookie = expiry;
       });
       const value = serializeConsent(answer, config, answeredAt);
+      let written = false;
       guarded('storage', () => {
         document.cookie = cookieLine(value);
+        written = true;
       });
-      remember(value);
+      // A browser that blocks cookies drops the write without a word; so
+      // does a second cookie of the same name (another path or domain) that
+      // this page reads first. Either way the next page will not have this
+      // answer: that is the one storage failure worth hearing about.
+      if (written && readBack() !== value) report(new Error(`the browser did not keep the consent cookie (${config.cookieName})`), 'storage');
+      memory.set(value);
     }
     listeners.forEach((listener) => guarded('subscriber', () => listener(state)));
     return answeredAt;

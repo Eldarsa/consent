@@ -18,6 +18,8 @@ export interface FakeBrowser {
   failNextStore(): void;
   /** Make every `document.cookie = …` throw from now on (a browser that refuses cookie access). */
   failCookieWrites(): void;
+  /** Ignore every `document.cookie = …` from now on, without an error (a browser that blocks cookies). */
+  dropCookieWrites(): void;
   /** How many `storage` listeners are registered. */
   storageListenerCount(): number;
   uninstall(): void;
@@ -25,7 +27,12 @@ export interface FakeBrowser {
 
 type G = { window?: unknown; document?: unknown; localStorage?: unknown; navigator?: unknown };
 
-export function installBrowser(opts: { cookies?: string; hostname?: string; gpc?: boolean; storage?: boolean } = {}): FakeBrowser {
+/**
+ * storage: true (default) = a working localStorage; false = none at all;
+ * 'blocked' = site data blocked: touching `localStorage` throws SecurityError,
+ * as Chrome does.
+ */
+export function installBrowser(opts: { cookies?: string; hostname?: string; gpc?: boolean; storage?: boolean | 'blocked' } = {}): FakeBrowser {
   const g = globalThis as unknown as G;
   const jar = new Map<string, string>();
   for (const part of (opts.cookies ?? '').split('; ').filter(Boolean)) jar.set(part.slice(0, part.indexOf('=')), part.slice(part.indexOf('=') + 1));
@@ -35,6 +42,7 @@ export function installBrowser(opts: { cookies?: string; hostname?: string; gpc?
   const storageListeners: ((event: { key: string; newValue: string | null }) => void)[] = [];
   let failStore = false;
   let failCookies = false;
+  let dropCookies = false;
 
   const document = {
     get cookie() {
@@ -43,6 +51,7 @@ export function installBrowser(opts: { cookies?: string; hostname?: string; gpc?
     set cookie(line: string) {
       if (failCookies) throw new Error('SecurityError: cookies are refused');
       writes.push(line);
+      if (dropCookies) return;
       const [pair] = line.split(';');
       const name = pair.slice(0, pair.indexOf('='));
       if (/max-age=0/.test(line)) jar.delete(name);
@@ -73,7 +82,14 @@ export function installBrowser(opts: { cookies?: string; hostname?: string; gpc?
     },
   };
   g.document = document;
-  if (opts.storage !== false) g.localStorage = localStorage;
+  if (opts.storage === 'blocked') {
+    Object.defineProperty(globalThis, 'localStorage', {
+      get() {
+        throw new Error("SecurityError: Failed to read the 'localStorage' property from 'Window': Access is denied for this document.");
+      },
+      configurable: true,
+    });
+  } else if (opts.storage !== false) g.localStorage = localStorage;
   else delete g.localStorage;
   Object.defineProperty(globalThis, 'navigator', { value: { globalPrivacyControl: opts.gpc === true }, configurable: true });
 
@@ -94,11 +110,14 @@ export function installBrowser(opts: { cookies?: string; hostname?: string; gpc?
     failCookieWrites: () => {
       failCookies = true;
     },
+    dropCookieWrites: () => {
+      dropCookies = true;
+    },
     storageListenerCount: () => storageListeners.length,
     uninstall() {
       g.window = previous.window;
       g.document = previous.document;
-      g.localStorage = previous.localStorage;
+      Object.defineProperty(globalThis, 'localStorage', { value: previous.localStorage, writable: true, configurable: true });
       if (previous.navigator) Object.defineProperty(globalThis, 'navigator', previous.navigator);
       else delete (globalThis as { navigator?: unknown }).navigator;
     },

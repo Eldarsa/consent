@@ -179,3 +179,24 @@ test('opt-out with Global Privacy Control: marketing is off before any answer, s
   const again = await open(context, '/?model=opt-out');
   expect(await commands(again)).toEqual([['default', 'granted', 'granted'], ['update', 'granted', 'denied']]);
 });
+
+test('site data blocked (touching localStorage throws, as in Chrome): page start, an answer and the next page work on the cookie alone, and nothing is reported', async ({ context }) => {
+  await context.addInitScript(() =>
+    Object.defineProperty(window, 'localStorage', {
+      get() {
+        throw new DOMException("Failed to read the 'localStorage' property from 'Window': Access is denied for this document.", 'SecurityError');
+      },
+      configurable: true,
+    }),
+  );
+  const page = await open(context);
+  expect(await commands(page)).toEqual([['default', 'denied', 'denied']]);
+  await answer(page, YES);
+  expect(await answerIn(context)).toBe('a1m1v1');
+
+  const next = await open(context);
+  expect(await commands(next)).toEqual([['default', 'denied', 'denied'], ['update', 'granted', 'granted']]);
+  expect(await next.evaluate(() => (window as any).applied)).toEqual([{ analytics: true, marketing: true, cause: 'start' }]);
+  expect(await page.evaluate(() => (window as any).errors)).toEqual([]);
+  expect(await next.evaluate(() => (window as any).errors)).toEqual([]);
+});
