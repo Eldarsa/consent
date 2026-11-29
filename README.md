@@ -57,7 +57,7 @@ export const consent = createConsent(CONSENT, {
       body: JSON.stringify({ ...state, source, answeredAt }),
       keepalive: true,
     }),
-  // A hook threw, the record was not taken, storage was refused. The answer was applied all the same.
+  // A hook threw, the record was not taken, or the browser did not keep the answer. The answer was applied all the same.
   onError: (error, step) => reportError(error, { step }),
 });
 ```
@@ -181,10 +181,15 @@ given. Renewing or repairing the cookie gives it what is left, never a fresh
 term, and an answer past its life counts for nothing in either copy.
 
 **Nothing a site or a browser throws can stop a decision.** If `onApply`, a
-subscriber or `record` throws, or the browser refuses a cookie or storage
-write, every other step still runs: the tags are told, the tools are told,
-the record is sent. The failure goes to `onError`; step `'storage'` means the
-answer is in force on this page but may not have been kept.
+subscriber or `record` throws, or the browser refuses the cookie, every
+other step still runs: the tags are told, the tools are told, the record is
+sent. The failure goes to `onError`; step `'storage'` means the answer is in
+force on this page but the next page will not have it: the cookie was
+refused, or reading it back does not give the answer just written (a browser
+that blocks cookies drops the write without an error; a second cookie of the
+same name on another path or domain can shadow it). A browser that offers no
+`localStorage` — site data blocked, some in-app browsers — is not an error
+and is never reported: the cookie alone carries the answer.
 
 **Tabs agree.** An answer in one tab reaches the tags, `onApply` and the
 banner in every other tab of the site at once. It travels by the memory's

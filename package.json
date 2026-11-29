@@ -1,6 +1,6 @@
 {
   "name": "@venturetime/consent",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Cookie consent without a banner vendor: the answer, its cookie, Google Consent Mode v2 signals and the banner's behaviour. No markup, no text, no database.",
   "license": "MIT",
   "type": "module",
